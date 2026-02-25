@@ -1,0 +1,497 @@
+#!/bin/bash
+# gh-notify — GitHub PR notification bot for your terminal
+# Polls PRs you've created, commented on, or are tagged as reviewer for.
+# Requires: gh CLI (authenticated), bash, and standard macOS/Unix tools.
+# No additional installations needed — runs on macOS Tahoe 26.2 out of the box.
+
+set -euo pipefail
+
+# ─── Configuration ────────────────────────────────────────────────────────────
+
+POLL_INTERVAL="${GH_NOTIFY_INTERVAL:-60}"          # seconds between polls
+NOTIFY_SOUND="${GH_NOTIFY_SOUND:-true}"            # play sound on macOS
+NOTIFY_DESKTOP="${GH_NOTIFY_DESKTOP:-true}"        # show macOS notification center alerts
+STATE_DIR="${GH_NOTIFY_STATE_DIR:-${HOME}/.gh-notify}"
+STATE_FILE="${STATE_DIR}/seen.json"
+CONFIG_FILE="${STATE_DIR}/config"
+COLOR="${GH_NOTIFY_COLOR:-true}"                   # colorized output
+COMPACT="${GH_NOTIFY_COMPACT:-false}"              # compact output mode
+MAX_AGE_DAYS="${GH_NOTIFY_MAX_AGE:-30}"            # ignore PRs older than this
+
+# ─── Color helpers ────────────────────────────────────────────────────────────
+
+if [[ "$COLOR" == "true" ]]; then
+    RED='\033[0;31m'
+    GREEN='\033[0;32m'
+    YELLOW='\033[0;33m'
+    BLUE='\033[0;34m'
+    MAGENTA='\033[0;35m'
+    CYAN='\033[0;36m'
+    BOLD='\033[1m'
+    DIM='\033[2m'
+    RESET='\033[0m'
+else
+    RED='' GREEN='' YELLOW='' BLUE='' MAGENTA='' CYAN='' BOLD='' DIM='' RESET=''
+fi
+
+# ─── Helpers ──────────────────────────────────────────────────────────────────
+
+log_info()  { echo -e "${DIM}[$(date '+%H:%M:%S')]${RESET} $*"; }
+log_err()   { echo -e "${RED}[$(date '+%H:%M:%S')] ERROR:${RESET} $*" >&2; }
+log_new()   { echo -e "${GREEN}${BOLD}[NEW]${RESET} $*"; }
+log_update(){ echo -e "${YELLOW}${BOLD}[UPD]${RESET} $*"; }
+
+get_username() {
+    gh api /user --jq '.login' 2>/dev/null
+}
+
+mac_notify() {
+    local title="$1" body="$2"
+    if [[ "$NOTIFY_DESKTOP" == "true" ]] && command -v osascript &>/dev/null; then
+        osascript -e "display notification \"${body}\" with title \"${title}\"" 2>/dev/null || true
+    fi
+    if [[ "$NOTIFY_SOUND" == "true" ]] && command -v afplay &>/dev/null; then
+        afplay /System/Library/Sounds/Blow.aiff &>/dev/null &
+    fi
+}
+
+ensure_state_dir() {
+    mkdir -p "$STATE_DIR"
+    if [[ ! -f "$STATE_FILE" ]]; then
+        echo '{}' > "$STATE_FILE"
+    fi
+}
+
+# Read a value from the seen-state JSON using built-in tools (no jq needed)
+state_get() {
+    local key="$1"
+    python3 -c "
+import json, sys
+with open('${STATE_FILE}') as f:
+    d = json.load(f)
+print(d.get('${key}', ''))
+" 2>/dev/null || echo ""
+}
+
+state_set() {
+    local key="$1" value="$2"
+    python3 -c "
+import json
+with open('${STATE_FILE}', 'r') as f:
+    d = json.load(f)
+d['${key}'] = '${value}'
+with open('${STATE_FILE}', 'w') as f:
+    json.dump(d, f, indent=2)
+" 2>/dev/null
+}
+
+# ─── PR Fetching ──────────────────────────────────────────────────────────────
+
+fetch_created_prs() {
+    local user="$1"
+    gh api graphql -f query='
+    query($user: String!) {
+      search(query: "is:pr is:open author:\($user)", type: ISSUE, first: 50) {
+        nodes {
+          ... on PullRequest {
+            number
+            title
+            url
+            repository { nameWithOwner }
+            updatedAt
+            state
+            reviewDecision
+            comments { totalCount }
+            reviews { totalCount }
+            isDraft
+          }
+        }
+      }
+    }' -f user="$user" --jq '.data.search.nodes' 2>/dev/null || echo '[]'
+}
+
+fetch_review_requested_prs() {
+    local user="$1"
+    gh api graphql -f query='
+    query($user: String!) {
+      search(query: "is:pr is:open review-requested:\($user)", type: ISSUE, first: 50) {
+        nodes {
+          ... on PullRequest {
+            number
+            title
+            url
+            repository { nameWithOwner }
+            updatedAt
+            state
+            reviewDecision
+            comments { totalCount }
+            reviews { totalCount }
+            isDraft
+          }
+        }
+      }
+    }' -f user="$user" --jq '.data.search.nodes' 2>/dev/null || echo '[]'
+}
+
+fetch_commented_prs() {
+    local user="$1"
+    gh api graphql -f query='
+    query($user: String!) {
+      search(query: "is:pr is:open commenter:\($user) -author:\($user)", type: ISSUE, first: 50) {
+        nodes {
+          ... on PullRequest {
+            number
+            title
+            url
+            repository { nameWithOwner }
+            updatedAt
+            state
+            reviewDecision
+            comments { totalCount }
+            reviews { totalCount }
+            isDraft
+          }
+        }
+      }
+    }' -f user="$user" --jq '.data.search.nodes' 2>/dev/null || echo '[]'
+}
+
+# ─── Processing & Display ────────────────────────────────────────────────────
+
+process_prs() {
+    local category="$1" prs_json="$2" username="$3"
+
+    local count
+    count=$(echo "$prs_json" | python3 -c "import json,sys; print(len(json.load(sys.stdin)))" 2>/dev/null || echo 0)
+
+    if [[ "$count" == "0" ]]; then
+        return
+    fi
+
+    python3 -c "
+import json, sys, os, subprocess, datetime
+
+state_file = '${STATE_FILE}'
+category = '${category}'
+username = '${username}'
+max_age = int('${MAX_AGE_DAYS}')
+compact = '${COMPACT}' == 'true'
+
+# Colors
+RED = '${RED}'
+GREEN = '${GREEN}'
+YELLOW = '${YELLOW}'
+BLUE = '${BLUE}'
+MAGENTA = '${MAGENTA}'
+CYAN = '${CYAN}'
+BOLD = '${BOLD}'
+DIM = '${DIM}'
+RESET = '${RESET}'
+
+prs = json.loads(sys.stdin.read())
+
+with open(state_file, 'r') as f:
+    state = json.load(f)
+
+now = datetime.datetime.now(datetime.timezone.utc)
+new_items = []
+updated_items = []
+unchanged_items = []
+
+for pr in prs:
+    if pr is None:
+        continue
+    repo = pr.get('repository', {}).get('nameWithOwner', '?')
+    number = pr.get('number', 0)
+    title = pr.get('title', '?')
+    url = pr.get('url', '')
+    updated_at = pr.get('updatedAt', '')
+    comments = pr.get('comments', {}).get('totalCount', 0)
+    reviews = pr.get('reviews', {}).get('totalCount', 0)
+    review_decision = pr.get('reviewDecision', '') or ''
+    is_draft = pr.get('isDraft', False)
+
+    # Skip old PRs
+    try:
+        pr_time = datetime.datetime.fromisoformat(updated_at.replace('Z', '+00:00'))
+        age = (now - pr_time).days
+        if age > max_age:
+            continue
+    except:
+        age = 0
+
+    key = f'{repo}#{number}'
+    prev_updated = state.get(key, '')
+
+    if prev_updated == '':
+        new_items.append((repo, number, title, url, updated_at, comments, reviews, review_decision, is_draft, age))
+    elif prev_updated != updated_at:
+        updated_items.append((repo, number, title, url, updated_at, comments, reviews, review_decision, is_draft, age))
+    else:
+        unchanged_items.append((repo, number, title, url, updated_at, comments, reviews, review_decision, is_draft, age))
+
+    # Update state
+    state[key] = updated_at
+
+# Save state
+with open(state_file, 'w') as f:
+    json.dump(state, f, indent=2)
+
+# Category headers and icons
+cat_info = {
+    'created':  (f'{CYAN}{BOLD}  PRs You Created{RESET}', ''),
+    'review':   (f'{MAGENTA}{BOLD}  Review Requested{RESET}', ''),
+    'commented': (f'{BLUE}{BOLD}  PRs You Commented On{RESET}', ''),
+}
+header, icon = cat_info.get(category, (category, ''))
+
+all_items = new_items + updated_items + unchanged_items
+if not all_items:
+    return
+
+print(f'\n{header} ({len(all_items)})')
+print(f'{DIM}{\"─\" * 60}{RESET}')
+
+def review_badge(rd):
+    if rd == 'APPROVED':
+        return f'{GREEN} APPROVED{RESET}'
+    elif rd == 'CHANGES_REQUESTED':
+        return f'{RED} CHANGES{RESET}'
+    elif rd == 'REVIEW_REQUIRED':
+        return f'{YELLOW} NEEDS REVIEW{RESET}'
+    return ''
+
+def format_pr(prefix, repo, number, title, url, updated_at, comments, reviews, rd, is_draft, age):
+    draft_tag = f'{DIM}[DRAFT]{RESET} ' if is_draft else ''
+    badge = review_badge(rd)
+    age_str = f'{age}d ago' if age > 0 else 'today'
+
+    if compact:
+        print(f'{prefix} {draft_tag}{BOLD}{repo}#{number}{RESET}: {title}{badge}')
+    else:
+        print(f'{prefix} {draft_tag}{BOLD}{repo}#{number}{RESET}')
+        print(f'    {title}{badge}')
+        print(f'    {DIM}{url}{RESET}')
+        meta = f'    {DIM}{comments} comments | {reviews} reviews | updated {age_str}{RESET}'
+        print(meta)
+
+for item in new_items:
+    format_pr(f'{GREEN}{BOLD}[NEW]{RESET}', *item)
+    # Send macOS notification for new PRs
+    repo, number, title = item[0], item[1], item[2]
+    try:
+        subprocess.run([
+            'osascript', '-e',
+            f'display notification \"{title}\" with title \"gh-notify: New PR\" subtitle \"{repo}#{number}\"'
+        ], capture_output=True, timeout=5)
+    except:
+        pass
+
+for item in updated_items:
+    format_pr(f'{YELLOW}{BOLD}[UPD]{RESET}', *item)
+    repo, number, title = item[0], item[1], item[2]
+    try:
+        subprocess.run([
+            'osascript', '-e',
+            f'display notification \"{title}\" with title \"gh-notify: PR Updated\" subtitle \"{repo}#{number}\"'
+        ], capture_output=True, timeout=5)
+    except:
+        pass
+
+for item in unchanged_items:
+    format_pr(f'{DIM}[---]{RESET}', *item)
+" <<< "$prs_json"
+}
+
+# ─── Main Loop ────────────────────────────────────────────────────────────────
+
+print_banner() {
+    echo -e "${BOLD}"
+    echo '  ╔══════════════════════════════════════════╗'
+    echo '  ║         gh-notify — PR Watcher           ║'
+    echo '  ╚══════════════════════════════════════════╝'
+    echo -e "${RESET}"
+    echo -e "  ${DIM}Polling every ${POLL_INTERVAL}s | Ctrl+C to quit${RESET}"
+    echo -e "  ${DIM}State: ${STATE_FILE}${RESET}"
+    echo ""
+}
+
+print_help() {
+    echo -e "${BOLD}gh-notify${RESET} — GitHub PR notification bot for your terminal"
+    echo ""
+    echo -e "${BOLD}USAGE${RESET}"
+    echo "    gh-notify [options]"
+    echo "    gh-notify <command>"
+    echo ""
+    echo -e "${BOLD}COMMANDS${RESET}"
+    echo "    watch       Start the polling watcher (default)"
+    echo "    once        Run a single poll and exit"
+    echo "    clear       Clear all seen-PR state"
+    echo "    status      Show current config and state info"
+    echo "    help        Show this help message"
+    echo ""
+    echo -e "${BOLD}OPTIONS${RESET}"
+    echo "    -i, --interval SEC    Polling interval in seconds (default: 60)"
+    echo "    -c, --compact         Compact single-line output"
+    echo "    -q, --quiet           No desktop notifications or sounds"
+    echo "    --no-color            Disable colored output"
+    echo "    --max-age DAYS        Ignore PRs older than DAYS (default: 30)"
+    echo ""
+    echo -e "${BOLD}ENVIRONMENT VARIABLES${RESET}"
+    echo "    GH_NOTIFY_INTERVAL    Polling interval (default: 60)"
+    echo "    GH_NOTIFY_SOUND       Enable sound (default: true)"
+    echo "    GH_NOTIFY_DESKTOP     Enable desktop notifications (default: true)"
+    echo "    GH_NOTIFY_COLOR       Colorized output (default: true)"
+    echo "    GH_NOTIFY_COMPACT     Compact output (default: false)"
+    echo "    GH_NOTIFY_MAX_AGE     Max PR age in days (default: 30)"
+    echo "    GH_NOTIFY_STATE_DIR   State directory (default: ~/.gh-notify)"
+    echo ""
+    echo -e "${BOLD}EXAMPLES${RESET}"
+    echo "    gh-notify                     # start watching (default)"
+    echo "    gh-notify once                # single poll, then exit"
+    echo "    gh-notify -i 120 --compact    # poll every 2 min, compact mode"
+    echo "    gh-notify clear               # reset seen-PR state"
+    echo ""
+    echo -e "${BOLD}REQUIREMENTS${RESET}"
+    echo "    - gh CLI (authenticated via 'gh auth login')"
+    echo "    - bash, python3 (built-in on macOS)"
+    echo "    - No additional installations needed"
+}
+
+do_poll() {
+    local username="$1"
+    local start_time end_time elapsed
+
+    start_time=$(date +%s)
+
+    echo -e "\n${BOLD}${DIM}━━━ Poll at $(date '+%Y-%m-%d %H:%M:%S') ━━━${RESET}"
+
+    local created review commented
+    created=$(fetch_created_prs "$username")
+    review=$(fetch_review_requested_prs "$username")
+    commented=$(fetch_commented_prs "$username")
+
+    process_prs "created" "$created" "$username"
+    process_prs "review" "$review" "$username"
+    process_prs "commented" "$commented" "$username"
+
+    end_time=$(date +%s)
+    elapsed=$((end_time - start_time))
+    echo -e "\n${DIM}Poll completed in ${elapsed}s${RESET}"
+}
+
+do_watch() {
+    local username="$1"
+    print_banner
+    log_info "Authenticated as ${BOLD}${username}${RESET}"
+    log_info "Watching PRs: created, review-requested, commented"
+    echo ""
+
+    trap 'echo -e "\n${DIM}Goodbye!${RESET}"; exit 0' INT TERM
+
+    while true; do
+        do_poll "$username"
+        echo -e "${DIM}Next poll in ${POLL_INTERVAL}s... (press Ctrl+C to quit)${RESET}"
+        sleep "$POLL_INTERVAL"
+    done
+}
+
+do_clear() {
+    ensure_state_dir
+    echo '{}' > "$STATE_FILE"
+    log_info "Cleared all seen-PR state."
+}
+
+do_status() {
+    local username
+    username=$(get_username)
+    echo -e "${BOLD}gh-notify status${RESET}"
+    echo -e "  User:           ${username}"
+    echo -e "  Interval:       ${POLL_INTERVAL}s"
+    echo -e "  Desktop notify: ${NOTIFY_DESKTOP}"
+    echo -e "  Sound:          ${NOTIFY_SOUND}"
+    echo -e "  Color:          ${COLOR}"
+    echo -e "  Compact:        ${COMPACT}"
+    echo -e "  Max age:        ${MAX_AGE_DAYS} days"
+    echo -e "  State dir:      ${STATE_DIR}"
+    if [[ -f "$STATE_FILE" ]]; then
+        local tracked
+        tracked=$(python3 -c "import json; f=open('${STATE_FILE}'); print(len(json.load(f)))" 2>/dev/null || echo "?")
+        echo -e "  Tracked PRs:    ${tracked}"
+    fi
+}
+
+# ─── Argument Parsing ─────────────────────────────────────────────────────────
+
+main() {
+    # Check for gh CLI
+    if ! command -v gh &>/dev/null; then
+        log_err "gh CLI not found. Install it from https://cli.github.com"
+        exit 1
+    fi
+
+    # Check gh auth
+    if ! gh auth status &>/dev/null 2>&1; then
+        log_err "Not authenticated with gh. Run: gh auth login"
+        exit 1
+    fi
+
+    ensure_state_dir
+
+    local cmd="watch"
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            watch|once|clear|status|help)
+                cmd="$1"; shift ;;
+            -i|--interval)
+                POLL_INTERVAL="$2"; shift 2 ;;
+            -c|--compact)
+                COMPACT="true"; shift ;;
+            -q|--quiet)
+                NOTIFY_DESKTOP="false"; NOTIFY_SOUND="false"; shift ;;
+            --no-color)
+                COLOR="false"
+                RED='' GREEN='' YELLOW='' BLUE='' MAGENTA='' CYAN='' BOLD='' DIM='' RESET=''
+                shift ;;
+            --max-age)
+                MAX_AGE_DAYS="$2"; shift 2 ;;
+            -h|--help)
+                cmd="help"; shift ;;
+            *)
+                log_err "Unknown option: $1"
+                echo "Run 'gh-notify help' for usage."
+                exit 1 ;;
+        esac
+    done
+
+    case "$cmd" in
+        help)
+            print_help
+            exit 0 ;;
+        clear)
+            do_clear
+            exit 0 ;;
+        status)
+            do_status
+            exit 0 ;;
+    esac
+
+    # Get username for watch/once
+    local username
+    username=$(get_username)
+    if [[ -z "$username" ]]; then
+        log_err "Could not determine GitHub username. Check your gh auth."
+        exit 1
+    fi
+
+    case "$cmd" in
+        once)
+            do_poll "$username"
+            ;;
+        watch)
+            do_watch "$username"
+            ;;
+    esac
+}
+
+main "$@"
